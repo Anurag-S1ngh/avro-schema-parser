@@ -422,6 +422,91 @@ describe('avroToJsonSchema()', function () {
     expect(result.properties.b).toEqual({type: 'object', additionalProperties: expectedItem});
     expect(result.properties.c).toEqual({oneOf: [expectedItem, {type: 'null'}], default: null});
   });
+
+  it('should not leak field metadata between references to the same named type', async function () {
+    const result = await avroToJsonSchema({
+      name: 'Root',
+      namespace: 'com.example',
+      type: 'record',
+      fields: [
+        {
+          name: 'first',
+          type: {type: 'record', name: 'Item', fields: [{name: 'x', type: 'string'}]},
+          doc: 'first doc',
+          default: {x: 'a'},
+        },
+        {name: 'second', type: 'com.example.Item'},
+        {name: 'third', type: 'Item', doc: 'third doc'},
+      ],
+    } as any);
+    const item = {
+      type: 'object',
+      required: ['x'],
+      properties: {x: {type: 'string'}},
+    };
+    expect(result.properties.first).toEqual({
+      ...item,
+      description: 'first doc',
+      default: {x: 'a'},
+      'x-parser-schema-id': 'Item',
+    });
+    expect(result.properties.second).toEqual({
+      ...item,
+      'x-parser-schema-id': 'com.example.Item',
+    });
+    expect(result.properties.third).toEqual({
+      ...item,
+      description: 'third doc',
+      'x-parser-schema-id': 'Item',
+    });
+  });
+
+  it('should resolve references using namespaces inherited by named definitions', async function () {
+    const result = await avroToJsonSchema({
+      name: 'Root',
+      namespace: 'com.example',
+      type: 'record',
+      fields: [
+        {
+          name: 'nested',
+          type: {
+            type: 'record',
+            name: 'Nested',
+            fields: [
+              {
+                name: 'leaf',
+                type: {type: 'record', name: 'Leaf', fields: [{name: 'value', type: 'string'}]},
+              },
+            ],
+          },
+        },
+        {name: 'nestedRef', type: {type: 'array', items: 'com.example.Nested'}},
+        {name: 'leafRef', type: 'com.example.Leaf'},
+        {
+          name: 'sub',
+          type: {
+            type: 'record',
+            name: 'Sub',
+            namespace: 'com.example.sub',
+            fields: [
+              {
+                name: 'inner',
+                type: {type: 'record', name: 'Inner', fields: [{name: 'value', type: 'string'}]},
+              },
+            ],
+          },
+        },
+        {name: 'innerRef', type: {type: 'map', values: 'com.example.sub.Inner'}},
+      ],
+    } as any);
+    expect(result.properties.nestedRef.items.properties).toEqual(result.properties.nested.properties);
+    expect(result.properties.nestedRef.items['x-parser-schema-id']).toBe('com.example.Nested');
+    expect(result.properties.leafRef.properties).toEqual(result.properties.nested.properties.leaf.properties);
+    expect(result.properties.leafRef['x-parser-schema-id']).toBe('com.example.Leaf');
+    expect(result.properties.innerRef.additionalProperties.properties)
+      .toEqual(result.properties.sub.properties.inner.properties);
+    expect(result.properties.innerRef.additionalProperties['x-parser-schema-id']).toBe('com.example.sub.Inner');
+  });
 });
 
 function toParseInput(raw: string): ParseSchemaInput {

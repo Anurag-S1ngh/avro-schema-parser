@@ -80,17 +80,18 @@ const typeMappings: Record<string, JSONSchema7TypeName> = {
   uuid: 'string',
 };
 
-function commonAttributesMapping(avroDefinition: AvroSchema, jsonSchema: SpecTypesV2.AsyncAPISchemaDefinition, recordCache: { [key:string]: AsyncAPISchema }): void {
+function commonAttributesMapping(avroDefinition: AvroSchema, jsonSchema: SpecTypesV2.AsyncAPISchemaDefinition, recordCache: { [key:string]: AsyncAPISchema }, enclosingNamespace?: string, isNamedRecordDefinition = false): void {
   if (avroDefinition.doc) jsonSchema.description = avroDefinition.doc;
   if (avroDefinition.default !== undefined) jsonSchema.default = avroDefinition.default;
 
   const fullyQualifiedName = getFullyQualifiedName(avroDefinition);
-  if (fullyQualifiedName !== undefined && recordCache[fullyQualifiedName]) {
+  if (fullyQualifiedName !== undefined &&
+    (isNamedRecordDefinition || resolveCachedRecordName(fullyQualifiedName, recordCache, enclosingNamespace))) {
     jsonSchema['x-parser-schema-id'] = fullyQualifiedName;
   }
 }
 
-function getFullyQualifiedName(avroDefinition: AvroSchema | string) {
+function getFullyQualifiedName(avroDefinition: AvroSchema | string, enclosingNamespace?: string) {
   if (typeof avroDefinition === 'string') {
     return avroDefinition;
   }
@@ -99,8 +100,14 @@ function getFullyQualifiedName(avroDefinition: AvroSchema | string) {
   }
 
   if (avroDefinition.name) {
+    if (avroDefinition.name.includes('.')) {
+      return avroDefinition.name;
+    }
     if (avroDefinition.namespace) {
       return `${avroDefinition.namespace}.${avroDefinition.name}`;
+    }
+    if (enclosingNamespace) {
+      return `${enclosingNamespace}.${avroDefinition.name}`;
     }
     return avroDefinition.name;
   }
@@ -116,8 +123,33 @@ function getFullyQualifiedName(avroDefinition: AvroSchema | string) {
   return undefined;
 }
 
+function getEnclosingNamespace(avroDefinition: AvroSchema, enclosingNamespace?: string): string | undefined {
+  if (!avroDefinition || typeof avroDefinition !== 'object') {
+    return enclosingNamespace;
+  }
+  if (typeof avroDefinition.name === 'string' && avroDefinition.name.includes('.')) {
+    return avroDefinition.name.substring(0, avroDefinition.name.lastIndexOf('.'));
+  }
+  return (avroDefinition.namespace as string) || enclosingNamespace;
+}
+
 function cloneSchema<T>(schema: T): T {
   return JSON.parse(JSON.stringify(schema));
+}
+
+function resolveCachedRecordName(
+  name: string | undefined,
+  recordCache: Record<string, AsyncAPISchema>,
+  enclosingNamespace?: string,
+): string | undefined {
+  if (!name) return undefined;
+  if (recordCache[name]) return name;
+  // Avro resolves unqualified names against the enclosing namespace.
+  if (enclosingNamespace && !name.includes('.')) {
+    const qualified = `${enclosingNamespace}.${name}`;
+    if (recordCache[qualified]) return qualified;
+  }
+  return undefined;
 }
 
 function resolveCachedRecord(
@@ -125,14 +157,8 @@ function resolveCachedRecord(
   recordCache: Record<string, SpecTypesV2.AsyncAPISchemaDefinition>,
   enclosingNamespace?: string,
 ): SpecTypesV2.AsyncAPISchemaDefinition | undefined {
-  if (!name) return undefined;
-  if (recordCache[name]) return recordCache[name];
-  // Avro resolves unqualified names against the enclosing namespace.
-  if (enclosingNamespace && !name.includes('.')) {
-    const qualified = `${enclosingNamespace}.${name}`;
-    if (recordCache[qualified]) return recordCache[qualified];
-  }
-  return undefined;
+  const cachedName = resolveCachedRecordName(name, recordCache, enclosingNamespace);
+  return cachedName ? recordCache[cachedName] : undefined;
 }
 
 /**
@@ -294,10 +320,9 @@ async function convertAvroToJsonSchema(avroDefinition: AvroSchema , isTopLevel: 
     break;
   }
   case 'record': {
-    const recordNamespace = (avroDefinition.namespace as string) || enclosingNamespace;
+    const recordNamespace = getEnclosingNamespace(avroDefinition, enclosingNamespace);
     const propsMap = await processRecordSchema(avroDefinition, recordCache, jsonSchema, recordNamespace);
     jsonSchema.properties = Object.fromEntries(propsMap.entries());
-    cacheAvroRecordDef(recordCache, getFullyQualifiedName(avroDefinition), jsonSchema);
     break;
   }
   default: {
@@ -310,8 +335,22 @@ async function convertAvroToJsonSchema(avroDefinition: AvroSchema , isTopLevel: 
   }
   }
 
-  commonAttributesMapping(avroDefinition, jsonSchema, recordCache);
+  const isNamedRecordDefinition = type === 'record' &&
+    typeof avroDefinition === 'object' && avroDefinition !== null &&
+    !Array.isArray(avroDefinition) && Boolean(avroDefinition.name);
+  commonAttributesMapping(avroDefinition, jsonSchema, recordCache, enclosingNamespace, isNamedRecordDefinition);
   additionalAttributesMapping(type, avroDefinition, jsonSchema);
+
+  // Cache the original named-type definition before any field-specific
+  // attributes are applied on top of it.
+  if (typeof avroDefinition === 'object' && avroDefinition !== null &&
+    !Array.isArray(avroDefinition) && avroDefinition.name &&
+    ['record', 'enum', 'fixed'].includes(String(type))) {
+    const cacheKey = getFullyQualifiedName(avroDefinition, enclosingNamespace);
+    if (cacheKey && !typeMappings[cacheKey]) {
+      cacheAvroRecordDef(recordCache, cacheKey, cloneSchema(jsonSchema));
+    }
+  }
 
   return jsonSchema;
 }
@@ -331,15 +370,10 @@ async function processRecordSchema(avroDefinition: AvroSchema, recordCache: Reco
     const def = await convertAvroToJsonSchema(field.type, false, recordCache, enclosingNamespace);
 
     requiredAttributesMapping(field, jsonSchema, field.default !== undefined);
-    commonAttributesMapping(field, def, recordCache);
+    commonAttributesMapping(field, def, recordCache, enclosingNamespace);
     additionalAttributesMapping(field.type, field, def);
 
     propsMap.set(field.name, def);
-    // If there is a name for the sub record cache it under the name.
-    const qualifiedFieldName = getFullyQualifiedName(field.type);
-    if (qualifiedFieldName && !typeMappings[qualifiedFieldName] && Object.keys(def).length > 0) {
-      cacheAvroRecordDef(recordCache, qualifiedFieldName, def);
-    }
   }
   return propsMap;
 }
@@ -367,10 +401,6 @@ async function processUnionSchema(jsonSchema: SpecTypesV2.AsyncAPISchemaDefiniti
       nullDef = def;
     } else {
       jsonSchema.oneOf.push(def);
-      const qualifiedName = getFullyQualifiedName(avroDef);
-      if (qualifiedName && !typeMappings[qualifiedName] && Object.keys(def).length > 0) {
-        cacheAvroRecordDef(recordCache, qualifiedName, def);
-      }
     }
   }
   if (nullDef) jsonSchema.oneOf.push(nullDef);
